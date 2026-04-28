@@ -550,6 +550,115 @@ async def test_relationship_upsert_with_endpoint_merge(
         assert rel["predicate"] == "connects"
 
 
+# =============================================================================
+# Polymorphic relation: multiple from/to tables
+# =============================================================================
+
+
+@dataclass
+class _Person:
+    value: str
+
+
+@dataclass
+class _Tech:
+    value: str
+
+
+@dataclass
+class _Org:
+    value: str
+
+
+_polymorphic_state: dict[str, Any] = {}
+
+
+async def _declare_polymorphic_mentions() -> None:
+    statement_schema = await falkor.TableSchema.from_class(
+        Document, primary_key="filename"
+    )
+    person_schema = await falkor.TableSchema.from_class(_Person, primary_key="value")
+    tech_schema = await falkor.TableSchema.from_class(_Tech, primary_key="value")
+    org_schema = await falkor.TableSchema.from_class(_Org, primary_key="value")
+
+    statement_table: Any = await coco.use_mount(  # type: ignore[call-overload]
+        coco.component_subpath("setup", "statements"),
+        falkor.mount_table_target,
+        KG_DB,
+        "Statement",
+        statement_schema,
+        primary_key="filename",
+    )
+    person_table: Any = await coco.use_mount(  # type: ignore[call-overload]
+        coco.component_subpath("setup", "persons"),
+        falkor.mount_table_target,
+        KG_DB,
+        "Person",
+        person_schema,
+        primary_key="value",
+    )
+    tech_table: Any = await coco.use_mount(  # type: ignore[call-overload]
+        coco.component_subpath("setup", "techs"),
+        falkor.mount_table_target,
+        KG_DB,
+        "Tech",
+        tech_schema,
+        primary_key="value",
+    )
+    org_table: Any = await coco.use_mount(  # type: ignore[call-overload]
+        coco.component_subpath("setup", "orgs"),
+        falkor.mount_table_target,
+        KG_DB,
+        "Org",
+        org_schema,
+        primary_key="value",
+    )
+
+    mentions: Any = await coco.use_mount(  # type: ignore[call-overload]
+        coco.component_subpath("setup", "mentions"),
+        falkor.mount_relation_target,
+        KG_DB,
+        "MENTIONS",
+        statement_table,
+        [person_table, tech_table, org_table],
+    )
+
+    statement_table.declare_record(
+        row=Document(filename="s1.md", title="t", summary="")
+    )
+    person_table.declare_record(row=_Person(value="Alice"))
+    tech_table.declare_record(row=_Tech(value="Python"))
+    org_table.declare_record(row=_Org(value="OpenAI"))
+
+    mentions.declare_relation(from_id="s1.md", to_id="Alice", to_table=person_table)
+    mentions.declare_relation(from_id="s1.md", to_id="Python", to_table=tech_table)
+    mentions.declare_relation(from_id="s1.md", to_id="OpenAI", to_table=org_table)
+
+
+@requires_falkordb_server
+@pytest.mark.asyncio
+async def test_polymorphic_relation_endpoints(falkor_graph_name: str) -> None:
+    """Polymorphic to_table — one relation type, many endpoint labels."""
+    coco_env.context_provider.provide(
+        KG_DB, falkor.ConnectionFactory(uri=_FALKORDB_URI, graph=falkor_graph_name)
+    )
+    app = coco.App(
+        coco.AppConfig(name="test_polymorphic", environment=coco_env),
+        _declare_polymorphic_mentions,
+    )
+    await app.update()
+
+    client = AsyncFalkorDB.from_url(_FALKORDB_URI)
+    g = client.select_graph(falkor_graph_name)
+    res = await g.query(
+        "MATCH (s:Statement)-[m:MENTIONS]->(t) "
+        "RETURN labels(t)[0] AS label, t.value AS value ORDER BY label"
+    )
+    pairs = {(row[0], row[1]) for row in res.result_set}
+    await client.aclose()
+    assert pairs == {("Org", "OpenAI"), ("Person", "Alice"), ("Tech", "Python")}
+
+
 @requires_falkordb_server
 @pytest.mark.asyncio
 async def test_vector_index_attached(falkor_graph_name: str) -> None:

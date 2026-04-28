@@ -1323,14 +1323,21 @@ class TableTarget(
 class RelationTarget(
     Generic[RowT, coco.MaybePendingS], coco.ResolvesTo["RelationTarget[RowT]"]
 ):
-    """A target for writing relation records (edges) to a FalkorDB relationship type."""
+    """A target for writing relation records (edges) to a FalkorDB relationship type.
+
+    Supports polymorphic endpoints: ``from_tables`` / ``to_tables`` may each
+    name multiple node tables. When more than one is given, ``declare_relation``
+    must be called with explicit ``from_table=`` / ``to_table=`` to disambiguate.
+    """
 
     _provider: coco.TargetStateProvider[_RowValue, None, coco.MaybePendingS]
     _table_name: str
     _table_schema: TableSchema[RowT] | None
     _primary_key: str
-    _from_table: TableTarget[Any]
-    _to_table: TableTarget[Any]
+    _from_tables_by_name: dict[str, TableTarget[Any]]
+    _to_tables_by_name: dict[str, TableTarget[Any]]
+    _default_from_table: TableTarget[Any] | None
+    _default_to_table: TableTarget[Any] | None
 
     def __init__(
         self,
@@ -1338,15 +1345,17 @@ class RelationTarget(
         table_name: str,
         table_schema: TableSchema[RowT] | None,
         primary_key: str,
-        from_table: TableTarget[Any],
-        to_table: TableTarget[Any],
+        from_tables: Sequence[TableTarget[Any]],
+        to_tables: Sequence[TableTarget[Any]],
     ) -> None:
         self._provider = provider
         self._table_name = table_name
         self._table_schema = table_schema
         self._primary_key = primary_key
-        self._from_table = from_table
-        self._to_table = to_table
+        self._from_tables_by_name = {t.table_name: t for t in from_tables}
+        self._to_tables_by_name = {t.table_name: t for t in to_tables}
+        self._default_from_table = from_tables[0] if len(from_tables) == 1 else None
+        self._default_to_table = to_tables[0] if len(to_tables) == 1 else None
 
     def declare_relation(
         self: RelationTarget[RowT],
@@ -1354,12 +1363,50 @@ class RelationTarget(
         from_id: Any,
         to_id: Any,
         record: RowT | None = None,
+        from_table: TableTarget[Any] | None = None,
+        to_table: TableTarget[Any] | None = None,
     ) -> None:
-        """Declare a relation record (edge)."""
-        from_label = self._from_table.table_name
-        from_pk_field = self._from_table.primary_key
-        to_label = self._to_table.table_name
-        to_pk_field = self._to_table.primary_key
+        """Declare a relation record (edge).
+
+        ``from_table`` / ``to_table`` are optional when this relation has a
+        single from/to table; required when polymorphic.
+        """
+        if from_table is not None:
+            if from_table.table_name not in self._from_tables_by_name:
+                raise ValueError(
+                    f"from_table {from_table.table_name!r} is not in this "
+                    f"relation's declared from_tables: "
+                    f"{sorted(self._from_tables_by_name)!r}"
+                )
+            resolved_from = from_table
+        elif self._default_from_table is not None:
+            resolved_from = self._default_from_table
+        else:
+            raise ValueError(
+                "from_table is required for polymorphic relations "
+                f"(declared from_tables: {sorted(self._from_tables_by_name)!r})"
+            )
+
+        if to_table is not None:
+            if to_table.table_name not in self._to_tables_by_name:
+                raise ValueError(
+                    f"to_table {to_table.table_name!r} is not in this "
+                    f"relation's declared to_tables: "
+                    f"{sorted(self._to_tables_by_name)!r}"
+                )
+            resolved_to = to_table
+        elif self._default_to_table is not None:
+            resolved_to = self._default_to_table
+        else:
+            raise ValueError(
+                "to_table is required for polymorphic relations "
+                f"(declared to_tables: {sorted(self._to_tables_by_name)!r})"
+            )
+
+        from_label = resolved_from.table_name
+        from_pk_field = resolved_from.primary_key
+        to_label = resolved_to.table_name
+        to_pk_field = resolved_to.primary_key
 
         if record is not None:
             if self._table_schema is not None:
@@ -1496,21 +1543,43 @@ async def mount_table_target(
     return TableTarget(provider, table_schema, table_name, pk)
 
 
+def _normalize_tables(
+    tables: TableTarget[Any] | Collection[TableTarget[Any]],
+) -> list[TableTarget[Any]]:
+    if isinstance(tables, TableTarget):
+        return [tables]
+    return list(tables)
+
+
 def relation_target(
     db: ContextKey[ConnectionFactory],
     table_name: str,
-    from_table: TableTarget[Any],
-    to_table: TableTarget[Any],
+    from_table: TableTarget[Any] | Collection[TableTarget[Any]],
+    to_table: TableTarget[Any] | Collection[TableTarget[Any]],
     table_schema: TableSchema[RowT] | None = None,
     *,
     primary_key: str = "id",
     managed_by: target.ManagedBy = target.ManagedBy.SYSTEM,
 ) -> coco.TargetState[_RecordHandler]:
-    """Create a ``TargetState`` for a FalkorDB relationship type."""
+    """Create a ``TargetState`` for a FalkorDB relationship type.
+
+    ``from_table`` / ``to_table`` can each be a single ``TableTarget`` or a
+    collection of them. When a collection is given, the resulting relation
+    is polymorphic — at insert time, ``RelationTarget.declare_relation``
+    requires explicit ``from_table=`` / ``to_table=`` to disambiguate.
+    """
     _validate_identifier(table_name, "relation table name")
     _validate_identifier(primary_key, "primary key")
-    _validate_identifier(from_table.table_name, "from table name")
-    _validate_identifier(to_table.table_name, "to table name")
+    if from_table is None or to_table is None:
+        raise ValueError("from_table and to_table are required")
+    from_tables = _normalize_tables(from_table)
+    to_tables = _normalize_tables(to_table)
+    if not from_tables or not to_tables:
+        raise ValueError("from_table and to_table must each have at least one entry")
+    for t in from_tables:
+        _validate_identifier(t.table_name, "from table name")
+    for t in to_tables:
+        _validate_identifier(t.table_name, "to table name")
     if table_schema is not None and table_schema.primary_key != primary_key:
         raise ValueError(
             f"primary_key {primary_key!r} does not match schema's {table_schema.primary_key!r}"
@@ -1520,10 +1589,12 @@ def relation_target(
         table_schema=table_schema,
         primary_key=primary_key,
         is_relation=True,
-        from_label=from_table.table_name,
-        from_pk_field=from_table.primary_key,
-        to_label=to_table.table_name,
-        to_pk_field=to_table.primary_key,
+        # Track the union of endpoint labels in the spec/fingerprint so flows
+        # declaring the same relation type must agree on endpoint shape.
+        from_label="|".join(sorted(t.table_name for t in from_tables)),
+        from_pk_field=from_tables[0].primary_key,
+        to_label="|".join(sorted(t.table_name for t in to_tables)),
+        to_pk_field=to_tables[0].primary_key,
         managed_by=managed_by,
     )
     return _table_provider.target_state(key, spec)
@@ -1532,8 +1603,8 @@ def relation_target(
 def declare_relation_target(
     db: ContextKey[ConnectionFactory],
     table_name: str,
-    from_table: TableTarget[Any],
-    to_table: TableTarget[Any],
+    from_table: TableTarget[Any] | Collection[TableTarget[Any]],
+    to_table: TableTarget[Any] | Collection[TableTarget[Any]],
     table_schema: TableSchema[RowT] | None = None,
     *,
     primary_key: str = "id",
@@ -1541,6 +1612,8 @@ def declare_relation_target(
 ) -> RelationTarget[RowT, coco.PendingS]:
     """Declare a relation table target."""
     pk = table_schema.primary_key if table_schema is not None else primary_key
+    from_tables = _normalize_tables(from_table)
+    to_tables = _normalize_tables(to_table)
     provider = coco.declare_target_state_with_child(
         relation_target(
             db,
@@ -1552,14 +1625,16 @@ def declare_relation_target(
             managed_by=managed_by,
         )
     )
-    return RelationTarget(provider, table_name, table_schema, pk, from_table, to_table)
+    return RelationTarget(
+        provider, table_name, table_schema, pk, from_tables, to_tables
+    )
 
 
 async def mount_relation_target(
     db: ContextKey[ConnectionFactory],
     table_name: str,
-    from_table: TableTarget[Any],
-    to_table: TableTarget[Any],
+    from_table: TableTarget[Any] | Collection[TableTarget[Any]],
+    to_table: TableTarget[Any] | Collection[TableTarget[Any]],
     table_schema: TableSchema[RowT] | None = None,
     *,
     primary_key: str = "id",
@@ -1567,6 +1642,8 @@ async def mount_relation_target(
 ) -> RelationTarget[RowT]:
     """Mount a relation table target ready to receive ``declare_relation`` calls."""
     pk = table_schema.primary_key if table_schema is not None else primary_key
+    from_tables = _normalize_tables(from_table)
+    to_tables = _normalize_tables(to_table)
     provider = await coco.mount_target(
         relation_target(
             db,
@@ -1578,7 +1655,9 @@ async def mount_relation_target(
             managed_by=managed_by,
         )
     )
-    return RelationTarget(provider, table_name, table_schema, pk, from_table, to_table)
+    return RelationTarget(
+        provider, table_name, table_schema, pk, from_tables, to_tables
+    )
 
 
 # ---------------------------------------------------------------------------
